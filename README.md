@@ -4,12 +4,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.1.0_
+_Version: 0.2.0_
 
-`fstab-audit` reads an fstab file offline and reports missing mount hardening,
-risky mount options, duplicate mount points and malformed lines. It audits
-`/etc/fstab` by default or a path given as an argument. It emits text or JSON
-and uses only the Python standard library.
+`fstab-audit` reads fstab files offline and reports risky mount entries:
+missing `nodev`/`nosuid`/`noexec` hardening on scratch, home and boot mounts,
+network filesystems without safe options, weak `umask`/`fmask`/`dmask` masks,
+user-mountable sensitive mounts, duplicate mount points, malformed lines and
+invalid specs. It reads one file, many files, a directory of collected fstabs
+or stdin.
 
 ## Installation
 
@@ -18,102 +20,92 @@ python -m pip install -e .
 fstab-audit --version
 ```
 
-Development dependencies:
+## Showcase
 
-```sh
-python -m pip install -e ".[dev]"
-```
-
-## Example
-
-With a sample file named `demo.fstab`:
+Input (`demo.fstab`):
 
 ```text
-# demo fstab
-UUID=1111 / ext4 defaults 0 1
+# weak sample
+UUID=1111 / ext4 defaults,noatime 0 1
 tmpfs /tmp tmpfs defaults 0 0
-tmpfs /var/tmp tmpfs defaults,nosuid,nodev 0 0
+UUID=2222 /home ext4 defaults,nosuid,nodev 0 2
 server:/export /mnt/share nfs defaults 0 0
+/dev/sdb1 /mnt/usb vfat umask=0002 0 0
+/dev/sda2 none swap sw 0 0
 ```
 
-running the tool prints:
+Run:
 
-```text
+```console
 $ fstab-audit demo.fstab
 target: demo.fstab
-entries: 4
-findings: 3
+entries: 6
+findings: 4
   [high] demo.fstab:3 missing-hardening: mount /tmp is missing hardening options: nodev, nosuid, noexec
-  [high] demo.fstab:4 missing-hardening: mount /var/tmp is missing hardening options: noexec
   [medium] demo.fstab:5 network-filesystem: network filesystem nfs at /mnt/share is missing: nodev, nosuid
+  [medium] demo.fstab:6 weak-umask: option umask=0002 on /mnt/usb allows group or other write access
+  [low] demo.fstab:5 missing-netdev: network filesystem nfs at /mnt/share is missing _netdev
 ```
 
-Emit JSON:
+Fleet checks:
 
 ```sh
-fstab-audit /etc/fstab --json
+fstab-audit /etc/fstab
+fstab-audit /srv/collected-fstabs --json
+fstab-audit host1.fstab host2.fstab --strict
+ssh host 'cat /etc/fstab' | fstab-audit - --strict
 ```
 
-The JSON object contains `target`, `entries` (with line, source, mount point,
-filesystem type, options and dump/pass fields), a `summary` and a flat
-`findings` list.
+- With no path, `/etc/fstab` is audited. A directory is scanned recursively for
+  regular files; hidden paths and symlinks are skipped.
+- `--strict` exits with status 2 when there are findings, `1` on read or
+  encoding errors and `0` when clean.
+- A single input keeps the per-file JSON shape (`target`, `entries`,
+  `summary`, `findings`). Multiple inputs or a directory return `file_count`,
+  a combined `summary` and a `files` list where each entry has `file` plus the
+  per-file fields.
+- Files must be valid UTF-8; binary input is rejected with a clear error and
+  does not stop the audit of the remaining inputs.
 
-Use `--strict` to return exit status 2 when the audit has findings:
+## Checks
 
-```sh
-fstab-audit /etc/fstab --strict
-```
-
-## What is checked
-
-- **Parsing**: each non-comment line has 4 to 6 whitespace-separated fields:
-  source, mount point, filesystem type, options and optional dump and pass
-  numbers. Octal escapes in the mount point (for example `\040` for a space)
-  are decoded. Lines with too few or too many fields, or non-integer dump or
-  pass values, are reported as `malformed-line` (medium).
-- **Hardening requirements**:
-  - `/tmp`, `/var/tmp` and `/dev/shm`: `nodev`, `nosuid`, `noexec`. A missing
-    option is high severity.
-  - `/home`, `/boot` and `/boot/efi`: `nodev`, `nosuid`. A missing option is
-    medium severity.
-- **Effective option order**: the last option wins for `dev`/`nodev`,
-  `suid`/`nosuid` and `exec`/`noexec`. For example, `nosuid,suid` still allows
-  setuid binaries.
-- **Network filesystems** (medium): `nfs`, `nfs4`, `cifs`, `smbfs`, `sshfs`,
-  `fuse.sshfs` and `9p` must set `nodev` and `nosuid`.
-- **User-mountable sensitive mounts** (high): `/`, `/boot`, `/boot/efi`,
-  `/etc`, `/root`, `/usr` and `/var` must not use `user`, `users`, `owner` or
-  `group`.
-- **Duplicate mount points** (medium): the second and later entries for the
-  same mount point are reported. Swap entries are exempt.
-- **Swap entries**: filesystem type `swap` is parsed but skipped by option
-  checks.
-
-Findings are ordered by severity (high, medium, low), then line and code.
+- **Hardening**: `/tmp`, `/var/tmp` and `/dev/shm` require `nodev`, `nosuid`
+  and `noexec` (`high`); `/home`, `/boot` and `/boot/efi` require `nodev` and
+  `nosuid` (`medium`). `missing-hardening`.
+- **Network filesystems** (`nfs`, `nfs4`, `cifs`, `smbfs`, `sshfs`,
+  `fuse.sshfs`, `9p`) need `nodev` and `nosuid` (`medium`,
+  `network-filesystem`) and `_netdev` (`low`, `missing-netdev`).
+- **User mounts**: `user`, `users`, `owner` or `group` on `/`, `/boot`,
+  `/boot/efi`, `/etc`, `/root`, `/usr` or `/var` is `high`
+  (`user-mountable`).
+- **Masks**: `umask`, `fmask` or `dmask` values that leave group or other
+  write permission unmasked are `medium` (`weak-umask`); empty or non-octal
+  values are `low` (`invalid-option`).
+- **Structure**: duplicate mount points (`medium`), non-absolute mount points
+  (`medium`, `invalid-mountpoint`), duplicate options (`low`), empty
+  `UUID=`/`LABEL=`/`PARTUUID=`/`PARTLABEL=` specs (`low`, `invalid-spec`),
+  malformed field counts, non-integer or negative dump/pass fields (`medium`,
+  `malformed-line`). Swap entries are not checked for mount options or
+  duplicates.
+- **Escapes**: octal escapes such as `\040` are decoded in mount points.
+  Option order is honored, so a later `suid` overrides an earlier `nosuid`.
 
 ## Limits
 
-- This is a static audit of one fstab file. It does not read the current mount
-  table, `/proc/self/mountinfo`, `findmnt`, systemd `.mount` units, autofs
-  maps or `/etc/fstab.d`.
-- The required-option table covers common paths only. Custom mount points are
-  not judged for `nodev`, `nosuid` or `noexec`, and an absent entry for `/tmp`,
-  `/var/tmp` or `/dev/shm` is not flagged because it can be mounted elsewhere
-  (for example by a systemd unit).
-- `defaults` is treated as allowing setuid binaries, device files and program
-  execution, which matches the usual fstab default. Filesystem-specific
-  options are not interpreted beyond the pairs listed above.
-- Comments must start on their own line. A trailing `#` is not a comment and
-  becomes an extra field. Inline quoting is not supported; mount points with
-  spaces must use octal escapes.
-- Source devices, UUIDs and labels are not resolved or checked, and dump/pass
-  semantics are not validated beyond being integers.
-- Network filesystem types are matched by name. FUSE subtypes other than
-  `fuse.sshfs`, CIFS aliases and custom helpers can be missed.
-- The whole file is read as UTF-8 with replacement characters and processed in
-  memory. It does not verify file ownership or permissions.
-- `--strict` returns status 2 for any finding, including low-severity ones.
-  It returns 0 when the audit has no findings and 1 for input errors.
+- This is a static review of mount options, not a validation of the running
+  system. It does not check whether devices exist, whether mounts succeeded or
+  what `/proc/mounts` or systemd mount units actually use.
+- The hardening baseline is fixed and generic. Some distributions use `noexec`
+  on `/home` or different options; findings are suggestions, not mandates.
+- `fstab` has no inline comment syntax. A trailing `# comment` on an entry
+  line is reported as a malformed line.
+- Only the option names and mask values listed above are evaluated. Unknown
+  filesystems, `defaults` expansion, systemd-specific options other than
+  `_netdev`, subvolume syntax and `/etc/fstab.d` snippets are not interpreted.
+- `umask`/`fmask`/`dmask` checks assume a typical Linux vfat/exfat/ntfs
+  meaning of the octal mask; they are not meaningful for every filesystem.
+- Directory scans read every regular file with no size limit, and input must
+  be UTF-8.
 
 ## Development
 

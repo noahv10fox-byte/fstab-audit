@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+EMPTY_TAG_RE = re.compile(r"(?:UUID|LABEL|PARTUUID|PARTLABEL)=", re.IGNORECASE)
 SEVERITY_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
 REQUIRED: dict[str, tuple[str, ...]] = {
     "/tmp": ("nodev", "nosuid", "noexec"),
@@ -20,6 +21,7 @@ SCRATCH = {"/tmp", "/var/tmp", "/dev/shm"}
 SENSITIVE = {"/", "/boot", "/boot/efi", "/etc", "/root", "/usr", "/var"}
 USER_MOUNT_OPTIONS = {"user", "users", "owner", "group"}
 NETWORK_FILESYSTEMS = {"nfs", "nfs4", "cifs", "smbfs", "sshfs", "fuse.sshfs", "9p"}
+MASK_OPTIONS = {"umask", "fmask", "dmask"}
 
 
 class FstabAuditError(ValueError):
@@ -108,6 +110,13 @@ def _parse_entry(line: str, lineno: int) -> tuple[Entry | None, Finding | None]:
             "malformed-line",
             "dump and pass fields must be integers",
         )
+    if (dump is not None and dump < 0) or (passno is not None and passno < 0):
+        return None, Finding(
+            lineno,
+            "medium",
+            "malformed-line",
+            "dump and pass fields must not be negative",
+        )
     options = tuple(option for option in fields[3].split(",") if option)
     return (
         Entry(
@@ -136,8 +145,15 @@ def _check_entry(entry: Entry, duplicate: bool) -> list[Finding]:
     bases = _option_bases(entry.options)
     base_set = set(bases)
     state = _security_state(bases)
+    if not entry.mountpoint.startswith("/"):
+        add("medium", "invalid-mountpoint", f"mount point {entry.mountpoint!r} is not absolute")
+    if EMPTY_TAG_RE.fullmatch(entry.spec):
+        add("low", "invalid-spec", f"device spec {entry.spec!r} has no value")
     if duplicate:
         add("medium", "duplicate-mountpoint", f"duplicate mount point {entry.mountpoint}")
+    duplicates = sorted({name for name in bases if bases.count(name) > 1})
+    for name in duplicates:
+        add("low", "duplicate-option", f"mount {entry.mountpoint} repeats option {name}")
     if normalized in SENSITIVE and base_set & USER_MOUNT_OPTIONS:
         add(
             "high",
@@ -161,6 +177,31 @@ def _check_entry(entry: Entry, duplicate: bool) -> list[Finding]:
                 f"{', '.join(missing)}"
             )
             add("medium", "network-filesystem", message)
+        if "_netdev" not in base_set:
+            add(
+                "low",
+                "missing-netdev",
+                f"network filesystem {fstype} at {entry.mountpoint} is missing _netdev",
+            )
+    for option in entry.options:
+        name, _, value = option.partition("=")
+        base = name.lower()
+        if base not in MASK_OPTIONS:
+            continue
+        if not value:
+            add("low", "invalid-option", f"option {option} on {entry.mountpoint} has no value")
+            continue
+        try:
+            mask = int(value, 8)
+        except ValueError:
+            add("low", "invalid-option", f"option {option} on {entry.mountpoint} is not octal")
+            continue
+        if (mask & 0o022) != 0o022:
+            add(
+                "medium",
+                "weak-umask",
+                f"option {option} on {entry.mountpoint} allows group or other write access",
+            )
     return findings
 
 
@@ -196,7 +237,11 @@ def audit_target(target: str) -> AuditResult:
     """Read and audit one fstab file."""
     path = Path(target)
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        data = path.read_bytes()
     except OSError as exc:
         raise FstabAuditError(f"cannot read {path}: {exc.strerror or exc}") from exc
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise FstabAuditError(f"cannot read {path}: not valid UTF-8 text") from exc
     return audit_text(text, target)

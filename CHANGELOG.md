@@ -2,15 +2,40 @@
 
 All notable changes to this project are documented in this file.
 
-## [0.1.0] - 2026-12-17
+## [0.2.0] - 2026-12-17
 
 ### Added
 
-- fstab parser with 4 to 6 fields, octal mount-point escapes, optional dump
-  and pass numbers, and malformed-line findings.
-- Hardening checks for `/tmp`, `/var/tmp`, `/dev/shm`, `/home`, `/boot` and
-  `/boot/efi`, with last-option-wins handling.
-- Findings for network filesystems without `nodev` or `nosuid`, unprivileged
-  user mounts on sensitive paths and duplicate mount points.
-- Text and `--json` output, `--strict` mode, tests, CI, tag-driven release
-  workflow and MIT license.
+- `weak-umask` checks for `umask`, `fmask` and `dmask` values that leave group
+  or other write access, plus `invalid-option` for empty or non-octal masks.
+- `missing-netdev` for network filesystems without `_netdev`.
+- `invalid-mountpoint`, `invalid-spec`, `duplicate-option` and negative
+  dump/pass field validation.
+- Multi-file and directory audits, stdin (`-`) input, combined text and JSON
+  reports.
+- `fstab_audit.__main__` so `python -m fstab_audit` works.
+
+### Changed
+
+- Input is decoded as strict UTF-8; binary files and stdin give a clear error.
+- Large dump/pass fields are parsed as integers without a crash (Python int).
+
+### Fixed
+
+- `umask=0077`-style restrictive masks are no longer treated as weak.
+
+### Tests
+
+- Added tests for masks, malformed specs/mount points, duplicate options,
+  negative and huge numbers, multi-file/directory/stdin runs, binary input
+  and a 300-case random fuzz loop.
+
+## [0.1.0] - 2026-12-16
+
+### Added
+
+- Offline audit of fstab entries for missing hardening options, user-mountable
+  sensitive mounts, network filesystems without `nodev`/`nosuid`, duplicate
+  mount points and malformed lines.
+- Text and JSON reports, `--strict` exit code, octal escape decoding.
+- Tests, CI, tag-driven release workflow and MIT license.
