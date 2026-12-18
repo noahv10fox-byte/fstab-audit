@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `fstab-audit` reads fstab files offline and reports risky mount entries:
 missing `nodev`/`nosuid`/`noexec` hardening on scratch, home and boot mounts,
@@ -90,6 +90,32 @@ ssh host 'cat /etc/fstab' | fstab-audit - --strict
 - **Escapes**: octal escapes such as `\040` are decoded in mount points.
   Option order is honored, so a later `suid` overrides an earlier `nosuid`.
 
+## CI integration (0.3.0)
+
+The audit can run as a CI gate:
+
+```sh
+# SARIF 2.1.0 for code scanning dashboards
+fstab-audit /etc/fstab --format sarif > fstab-audit.sarif
+
+# Gate only on high findings, hide low findings from reports
+fstab-audit /etc/fstab --fail-on high --min-severity medium
+
+# Accept current findings, then fail only on new ones
+fstab-audit /etc/fstab --write-baseline baseline.json
+fstab-audit /etc/fstab --baseline baseline.json --fail-on medium
+
+# Suppress accepted findings with a code and an optional path glob
+printf 'weak-setting sysctl.d/*\n' > .auditignore
+fstab-audit /etc/fstab --ignore .auditignore --fail-on high
+```
+
+`--fail-on` accepts `none`, `low`, `medium` or `high`; `--strict` still means
+"fail on any finding". `--format` accepts `text`, `json` or `sarif`, and
+`--json` remains an alias for JSON. Baseline files store stable fingerprints
+built from the rule code and message, not line numbers. `.auditignore` lines
+use `<code> [path-glob]` and `#` comments.
+
 ## Limits
 
 - This is a static review of mount options, not a validation of the running
@@ -106,6 +132,9 @@ ssh host 'cat /etc/fstab' | fstab-audit - --strict
   meaning of the octal mask; they are not meaningful for every filesystem.
 - Directory scans read every regular file with no size limit, and input must
   be UTF-8.
+
+- - `uid=0`/`gid=0` is only reported when the option is written explicitly; a
+  missing `uid`/`gid` is not flagged.
 
 ## Development
 

@@ -186,6 +186,12 @@ def _check_entry(entry: Entry, duplicate: bool) -> list[Finding]:
     for option in entry.options:
         name, _, value = option.partition("=")
         base = name.lower()
+        if base in {"uid", "gid"} and value == "0" and normalized not in SCRATCH:
+            add(
+                "low",
+                "root-owner-option",
+                f"option {option} on {entry.mountpoint} maps files to root",
+            )
         if base not in MASK_OPTIONS:
             continue
         if not value:
